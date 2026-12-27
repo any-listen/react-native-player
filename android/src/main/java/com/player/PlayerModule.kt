@@ -42,46 +42,67 @@ class PlayerModule(reactContext: ReactApplicationContext) :
     null
   }
 
-  override fun setMediaSession(metadata: ReadableMap?, promise: Promise) = onMain(promise) {
-    if (metadata == null) {
-      if (store.loadMetadata() != null) {
-        store.clearMetadata()
-        PlayerHub.updateMetadata(null)
+  override fun setMediaSession(metadata: ReadableMap?, promise: Promise) {
+    UiThreadUtil.runOnUiThread {
+      try {
+        if (metadata == null) {
+          if (store.loadMetadata() != null) {
+            store.clearMetadata()
+            PlayerHub.updateMetadata(null)
+          }
+          promise.resolve(null)
+          return@runOnUiThread
+        }
+        val title = metadata.string("title") ?: throw IllegalArgumentException("metadata.title is required")
+        val next = PlayerMetadata(
+          title = title,
+          artist = metadata.string("artist"),
+          album = metadata.string("album"),
+          artwork = metadata.string("artwork"),
+          lyric = metadata.string("lyric"),
+          duration = metadata.number("duration")?.toLong(),
+          position = metadata.number("position")?.toLong(),
+        )
+        val changed = !next.sameAs(store.loadMetadata())
+        if (changed) store.saveMetadata(next)
+        // 服务未启动时自动启动;服务创建时会读取刚保存的元数据
+        startServiceThen(promise) {
+          if (changed) PlayerHub.updateMetadata(next)
+          promise.resolve(null)
+        }
+      } catch (e: Exception) {
+        promise.reject("PLAYER_ERROR", e)
       }
-      return@onMain null
     }
-    val title = metadata.string("title") ?: throw IllegalArgumentException("metadata.title is required")
-    val next = PlayerMetadata(
-      title = title,
-      artist = metadata.string("artist"),
-      album = metadata.string("album"),
-      artwork = metadata.string("artwork"),
-      lyric = metadata.string("lyric"),
-      duration = metadata.number("duration")?.toLong(),
-      position = metadata.number("position")?.toLong(),
-    )
-    if (!next.sameAs(store.loadMetadata())) {
-      store.saveMetadata(next)
-      PlayerHub.updateMetadata(next)
-    }
-    null
   }
 
-  override fun setResource(url: String, promise: Promise) = withEngine(promise) { it.setResource(url) }
+  override fun setResource(url: String, promise: Promise) {
+    UiThreadUtil.runOnUiThread {
+      startServiceThen(promise) { engine ->
+        try {
+          engine.setResource(url)
+          promise.resolve(null)
+        } catch (e: Exception) {
+          promise.reject("PLAYER_ERROR", e)
+        }
+      }
+    }
+  }
 
   override fun preload(url: String, promise: Promise) {
     UiThreadUtil.runOnUiThread {
-      try {
-        val engine = PlayerHub.engine ?: throw IllegalStateException("Playback service is not started")
-        engine.preload(url) { error ->
-          when (error) {
-            null -> promise.resolve(null)
-            is CancellationException -> promise.reject("PRELOAD_CANCELLED", error)
-            else -> promise.reject("PRELOAD_FAILED", error)
+      startServiceThen(promise) { engine ->
+        try {
+          engine.preload(url) { error ->
+            when (error) {
+              null -> promise.resolve(null)
+              is CancellationException -> promise.reject("PRELOAD_CANCELLED", error)
+              else -> promise.reject("PRELOAD_FAILED", error)
+            }
           }
+        } catch (error: Exception) {
+          promise.reject("PRELOAD_FAILED", error)
         }
-      } catch (error: Exception) {
-        promise.reject("PRELOAD_FAILED", error)
       }
     }
   }
@@ -141,6 +162,22 @@ class PlayerModule(reactContext: ReactApplicationContext) :
     if (hasKey(key) && !isNull(key)) getDouble(key).takeIf { it.isFinite() } else null
 
   private fun ReadableMap.bool(key: String): Boolean? = if (hasKey(key) && !isNull(key)) getBoolean(key) else null
+
+  /** 服务未启动时自动启动,就绪后在主线程回调 engine;启动失败统一 reject START_SERVICE_FAILED */
+  private fun startServiceThen(promise: Promise, block: (AudioEngine) -> Unit) {
+    try {
+      PlayerHub.start(reactApplicationContext) {
+        val engine = PlayerHub.engine
+        if (engine == null) {
+          promise.reject("PLAYER_ERROR", IllegalStateException("Playback service is not ready"))
+        } else {
+          block(engine)
+        }
+      }
+    } catch (e: Exception) {
+      promise.reject("START_SERVICE_FAILED", e)
+    }
+  }
 
   // ExoPlayer 与 MediaSession 都要求在主线程访问
   private fun onMain(promise: Promise, block: () -> Any?) {
