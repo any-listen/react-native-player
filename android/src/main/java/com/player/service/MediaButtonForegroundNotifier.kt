@@ -20,6 +20,25 @@ internal object MediaButtonForegroundNotifier {
 
   fun enterForeground(service: Service) {
     val manager = service.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    // Android 13 以下的媒体通知按钮通过 ACTION_MEDIA_BUTTON 启动服务,每次点击都会走到这里。
+    // 如果媒体通知已在通知栏,直接复用同一个通知调用 startForeground,
+    // 否则占位通知会覆盖同 ID 的媒体通知,导致通知栏闪烁重建。
+    val notification = manager.activeNotifications
+      .firstOrNull { it.id == DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID }
+      ?.notification
+      ?: createPlaceholderNotification(service, manager)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      service.startForeground(
+        DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
+        notification,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+      )
+    } else {
+      service.startForeground(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, notification)
+    }
+  }
+
+  private fun createPlaceholderNotification(service: Service, manager: NotificationManager): Notification {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
       manager.getNotificationChannel(CHANNEL_ID) == null
     ) {
@@ -38,21 +57,12 @@ internal object MediaButtonForegroundNotifier {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
     }
-    val notification = builder
+    return builder
       .setSmallIcon(R.drawable.play)
       .setContentTitle(title)
       .setVisibility(Notification.VISIBILITY_PUBLIC)
       .setCategory(Notification.CATEGORY_TRANSPORT)
       .setOngoing(true)
       .build()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      service.startForeground(
-        DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-      )
-    } else {
-      service.startForeground(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, notification)
-    }
   }
 }
