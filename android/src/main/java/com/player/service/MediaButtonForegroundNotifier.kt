@@ -3,6 +3,7 @@ package com.player.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.pm.ServiceInfo
@@ -56,6 +57,16 @@ internal object MediaButtonForegroundNotifier {
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+    }
+    service.packageManager.getLaunchIntentForPackage(service.packageName)?.let { launchIntent ->
+      builder.setContentIntent(
+        PendingIntent.getActivity(
+          service,
+          0,
+          launchIntent,
+          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        ),
+      )
     }
     return builder
       .setSmallIcon(R.drawable.play)

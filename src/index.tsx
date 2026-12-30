@@ -19,7 +19,12 @@ export type { Metadata, Options, Times }
 AppRegistry.registerHeadlessTask(
   'AnyListenPlayerEvent',
   () => async (data: PlayerEventData) => {
-    dispatchPlayerEvent(data)
+    try {
+      dispatchPlayerEvent(data)
+    } catch (err) {
+      // 监听器抛错时也要让 headless task 正常结束,避免原生侧任务状态无法清理
+      console.error('dispatch player event failed', err)
+    }
   }
 )
 

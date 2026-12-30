@@ -30,31 +30,37 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+data class PlaybackTimes(val duration: Long, val buffered: Long, val position: Long)
 
 @UnstableApi
 private object PlayerCache {
   private const val TAG = "PlayerCache"
   private const val CACHE_DIR_NAME = "player-cache"
 
+  data class Handle(val cache: SimpleCache, val capacityBytes: Long)
+
   private var instance: SimpleCache? = null
-  private var maxSize = 0L
+  private var capacity = 0L
   private var references = 0
   private var databaseProvider: StandaloneDatabaseProvider? = null
 
   @Synchronized
-  fun acquire(context: Context, size: Long): SimpleCache {
+  fun acquire(context: Context, size: Long): Handle {
     val existing = instance
     if (existing != null) {
       // 旧服务的缓存释放可能尚未完成,沿用旧实例,避免在同一缓存目录上重复创建导致崩溃
-      if (size != maxSize) {
-        Log.w(TAG, "Reusing closing player cache with maxSize=$maxSize, requested=$size")
+      if (size != capacity) {
+        Log.w(TAG, "Reusing closing player cache with capacity=$capacity, requested=$size")
       }
       references++
-      return existing
+      return Handle(existing, capacity)
     }
     val provider = databaseProvider
       ?: StandaloneDatabaseProvider(context.applicationContext).also { databaseProvider = it }
@@ -64,19 +70,19 @@ private object PlayerCache {
       provider,
     )
     instance = created
-    maxSize = size
+    capacity = size
     references = 1
-    return created
+    return Handle(created, size)
   }
 
   @Synchronized
-  fun release(cache: SimpleCache) {
-    check(cache === instance && references > 0)
+  fun release(handle: Handle) {
+    check(handle.cache === instance && references > 0)
     references--
     if (references == 0) {
-      cache.release()
+      handle.cache.release()
       instance = null
-      maxSize = 0
+      capacity = 0
     }
   }
 }
@@ -89,12 +95,8 @@ class AudioEngine(
   private var metadata: PlayerMetadata?,
   private val emit: (event: String, data: Bundle) -> Unit,
 ) {
+  private val appContext = context.applicationContext
   private val cacheBytes = options.maxCacheSize.coerceAtLeast(0L) * BYTES_PER_MB
-  private val cache: SimpleCache? = if (cacheBytes > 0) {
-    PlayerCache.acquire(context, cacheBytes)
-  } else {
-    null
-  }
 
   /** 下载封面原图用;缩放后的结果再写入与音频共用的 SimpleCache,计入 maxCacheSize 配额 */
   private val artworkHttpFactory: DataSource.Factory = DefaultHttpDataSource.Factory()
@@ -117,10 +119,12 @@ class AudioEngine(
   private var currentUrl = ""
   private var refreshCount = 0
   private var genreToken: String? = null
+  private var currentOptions: PlayerOptions? = null
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val preloadExecutor = Executors.newSingleThreadExecutor()
-  private val preloadLimit = minOf(cacheBytes / 2, 1024L * 1024L)
+  private val cacheExecutor = Executors.newSingleThreadExecutor()
+  private val cacheFuture: Future<PlayerCache.Handle?>
   private class PreloadTask(val complete: (Exception?) -> Unit) {
     val cancelled = AtomicBoolean(false)
   }
@@ -132,7 +136,10 @@ class AudioEngine(
   val state: String get() = lastState
 
   private val listener = object : Player.Listener {
-    override fun onPlaybackStateChanged(playbackState: Int) = refreshState()
+    override fun onPlaybackStateChanged(playbackState: Int) {
+      if (playbackState == Player.STATE_ENDED) pauseAfterEnded()
+      refreshState()
+    }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
       if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
@@ -166,17 +173,37 @@ class AudioEngine(
   }
 
   init {
-    val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
-    val upstream: DataSource.Factory = if (cache == null) {
-      http
-    } else {
-      CacheDataSource.Factory()
-        .setCache(cache)
-        .setUpstreamDataSourceFactory(http)
-        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    // SimpleCache 初始化会扫描缓存目录与数据库,放到后台线程执行,避免阻塞主线程/服务创建
+    val cacheInit = Callable<PlayerCache.Handle?> {
+      if (released || cacheBytes <= 0) return@Callable null
+      val handle = PlayerCache.acquire(appContext, cacheBytes)
+      if (released) {
+        PlayerCache.release(handle)
+        null
+      } else {
+        handle
+      }
     }
-    // DefaultDataSource 仅把 http(s) 交给 upstream,本地文件不会进入缓存
-    val dataSourceFactory = DefaultDataSource.Factory(context, upstream)
+    cacheFuture = cacheExecutor.submit(cacheInit)
+    cacheExecutor.shutdown()
+
+    val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+    // 实际加载时再获取缓存(此时已在 ExoPlayer 的加载线程中),避免在服务创建时同步初始化缓存
+    val dataSourceFactory = object : DataSource.Factory {
+      override fun createDataSource(): DataSource {
+        val activeCache = cache()
+        val upstream: DataSource.Factory = if (activeCache == null) {
+          http
+        } else {
+          CacheDataSource.Factory()
+            .setCache(activeCache)
+            .setUpstreamDataSourceFactory(http)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        }
+        // DefaultDataSource 仅把 http(s) 交给 upstream,本地文件不会进入缓存
+        return DefaultDataSource.Factory(appContext, upstream).createDataSource()
+      }
+    }
 
     player = ExoPlayer.Builder(context)
       .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
@@ -196,27 +223,49 @@ class AudioEngine(
     applyMetadataToItem()
   }
 
+  /** 获取缓存句柄(可能阻塞等待初始化完成),只能在后台线程调用 */
+  private fun cacheHandle(): PlayerCache.Handle? = try {
+    cacheFuture.get()
+  } catch (_: Exception) {
+    null
+  }
+
+  /** 当前缓存实例(可能阻塞等待初始化完成),只能在后台线程调用 */
+  private fun cache(): SimpleCache? = cacheHandle()?.cache
+
   fun applyOptions(options: PlayerOptions) {
+    val previous = currentOptions
+    currentOptions = options
     autoPlay = options.autoPlay
-    player.setAudioAttributes(
-      AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
-      options.handleAudioFocus,
-    )
-    val offload = AudioOffloadPreferences.Builder()
-      .setAudioOffloadMode(
-        if (options.audioOffload) {
-          AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
-        } else {
-          AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
-        },
+    if (previous == null || previous.handleAudioFocus != options.handleAudioFocus) {
+      player.setAudioAttributes(
+        AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
+        options.handleAudioFocus,
       )
-      .setIsSpeedChangeSupportRequired(true)
-      .build()
-    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setAudioOffloadPreferences(offload).build()
+    }
     val volume = options.volume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
     val playbackRate = options.playbackRate.takeIf { it.isFinite() }?.coerceIn(0.1f, 4f) ?: 1f
-    player.volume = if (options.mute) 0f else volume
-    player.setPlaybackSpeed(playbackRate)
+    if (previous == null || previous.audioOffload != options.audioOffload || previous.playbackRate != options.playbackRate) {
+      // 只有需要变速播放时才要求设备支持变速卸载,避免播放速率为 1 时也被禁用 offload
+      val offload = AudioOffloadPreferences.Builder()
+        .setAudioOffloadMode(
+          if (options.audioOffload) {
+            AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+          } else {
+            AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+          },
+        )
+        .setIsSpeedChangeSupportRequired(playbackRate != 1f)
+        .build()
+      player.trackSelectionParameters =
+        player.trackSelectionParameters.buildUpon().setAudioOffloadPreferences(offload).build()
+    }
+    if (previous == null || previous.playbackRate != options.playbackRate) {
+      player.setPlaybackSpeed(playbackRate)
+    }
+    if (previous == null || previous.mute != options.mute || previous.volume != options.volume) {
+      player.volume = if (options.mute) 0f else volume
+    }
   }
 
   fun setResource(url: String) {
@@ -228,12 +277,17 @@ class AudioEngine(
     currentUrl = url
     refreshCount = 0
     genreToken = null
-    player.playWhenReady = false
-    player.setMediaItem(buildItem(url))
-    player.prepare()
-    if (autoPlay) {
-      player.seekTo(0)
-      player.play()
+    // 切换资源期间移除监听,避免旧资源的 READY/播放状态参与新资源的状态计算(并提前把 connecting 清掉)
+    player.removeListener(listener)
+    try {
+      player.playWhenReady = false
+      player.setMediaItem(buildItem(url))
+      player.prepare()
+      if (autoPlay) {
+        player.play()
+      }
+    } finally {
+      player.addListener(listener)
     }
     refreshState()
   }
@@ -246,21 +300,25 @@ class AudioEngine(
       "Preload requires an HTTP(S) URL"
     }
     require(!uri.host.isNullOrBlank()) { "Preload URL must include a host" }
-    val activeCache = cache ?: throw IllegalStateException("Preload requires a nonzero maxCacheSize when the service starts")
-    check(preloadLimit > 0) { "Cache size is too small to preload" }
-    val source = CacheDataSource.Factory()
-      .setCache(activeCache)
-      .setUpstreamDataSourceFactory(DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true))
-      .createDataSourceForDownloading()
+    check(cacheBytes > 0) { "Preload requires a nonzero maxCacheSize when the service starts" }
     val task = PreloadTask(complete)
     preloadTask = task
     preloadExecutor.execute {
       val error = try {
         if (!task.cancelled.get()) {
+          val handle = cacheHandle()
+            ?: throw IllegalStateException("Preload requires a nonzero maxCacheSize when the service starts")
+          // 使用实际缓存容量计算上限,兼容旧缓存尚未释放被复用时容量与当前设置不一致的情况
+          val limit = minOf(handle.capacityBytes / 2, MAX_PRELOAD_BYTES)
+          check(limit > 0) { "Cache size is too small to preload" }
+          val source = CacheDataSource.Factory()
+            .setCache(handle.cache)
+            .setUpstreamDataSourceFactory(DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true))
+            .createDataSourceForDownloading()
           try {
-            source.open(DataSpec.Builder().setUri(uri).setLength(preloadLimit).build())
+            source.open(DataSpec.Builder().setUri(uri).setLength(limit).build())
             val buffer = ByteArray(64 * 1024)
-            var remaining = preloadLimit
+            var remaining = limit
             while (remaining > 0 && !task.cancelled.get()) {
               val bytesRead = source.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
               // 包含 C.RESULT_END_OF_INPUT(-1),同时避免返回 0 时陷入死循环
@@ -320,13 +378,12 @@ class AudioEngine(
     if (hasResource) player.seekTo(positionMs.coerceAtLeast(0))
   }
 
-  /** 位置与时长单位均为毫秒 */
-  fun getTimes(): Triple<Long, Long, Long> {
+  fun getTimes(): PlaybackTimes {
     val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
-    return Triple(
-      duration,
-      player.bufferedPosition.coerceAtLeast(0L),
-      player.currentPosition.coerceAtLeast(0L),
+    return PlaybackTimes(
+      duration = duration,
+      buffered = player.bufferedPosition.coerceAtLeast(0L),
+      position = player.currentPosition.coerceAtLeast(0L),
     )
   }
 
@@ -361,6 +418,18 @@ class AudioEngine(
     )
   }
 
+  /** 播放结束后同步暂停状态(playWhenReady=false),与 JS 侧约定一致,并让通知栏播放按钮走前台服务启动 */
+  private fun pauseAfterEnded() {
+    if (!player.playWhenReady) return
+    // 不在 ExoPlayer 回调里直接调用播放器 API,避免重入
+    mainHandler.post {
+      if (released) return@post
+      if (player.playbackState == Player.STATE_ENDED && player.playWhenReady) {
+        player.pause()
+      }
+    }
+  }
+
   fun release() {
     if (released) return
     released = true
@@ -369,15 +438,17 @@ class AudioEngine(
     player.removeListener(listener)
     player.release()
     mainHandler.removeCallbacksAndMessages(null)
-    val activeCache = cache
-    if (activeCache != null) {
-      // 等预加载与封面下载退出后再释放缓存,避免并发访问
-      preloadExecutor.execute {
-        runCatching { artworkExecutor.awaitTermination(2, TimeUnit.SECONDS) }
-        PlayerCache.release(activeCache)
-      }
+    // 等预加载与封面下载退出后再释放缓存,避免并发访问
+    preloadExecutor.execute {
+      runCatching { artworkExecutor.awaitTermination(2, TimeUnit.SECONDS) }
+      releaseCache()
     }
     preloadExecutor.shutdown()
+  }
+
+  private fun releaseCache() {
+    val handle = cacheHandle() ?: return
+    PlayerCache.release(handle)
   }
 
   private fun applyMetadataToItem() {
@@ -390,7 +461,9 @@ class AudioEngine(
       player.clearMediaItems()
       return
     }
-    player.replaceMediaItem(0, item.buildUpon().setMediaMetadata(buildMediaMetadata(metadata)).build())
+    val index = player.currentMediaItemIndex
+    if (index == C.INDEX_UNSET) return
+    player.replaceMediaItem(index, item.buildUpon().setMediaMetadata(buildMediaMetadata(metadata)).build())
   }
 
   /** http(s) 封面在后台加载,完成后以 artworkData 写入;本地路径仍只用 URI */
@@ -420,17 +493,17 @@ class AudioEngine(
 
   /** 优先读取缓存中缩放后的封面;未命中则下载原图、缩放后写入缓存 */
   private fun loadArtworkBytes(url: String): ByteArray? {
-    val cacheKey = if (cache == null) null else ARTWORK_CACHE_KEY_PREFIX + url
-    if (cacheKey != null) readCachedArtwork(cacheKey)?.let { return it }
+    val activeCache = cache()
+    val cacheKey = if (activeCache == null) null else ARTWORK_CACHE_KEY_PREFIX + url
+    if (activeCache != null && cacheKey != null) readCachedArtwork(activeCache, cacheKey)?.let { return it }
     val original = downloadArtwork(url) ?: return null
     val bytes = shrinkArtwork(original) ?: return null
-    if (cacheKey != null) writeCachedArtwork(cacheKey, bytes)
+    if (activeCache != null && cacheKey != null) writeCachedArtwork(activeCache, cacheKey, bytes)
     return bytes
   }
 
   /** 读取缓存中已缩放的封面;内容损坏或已被淘汰时返回 null */
-  private fun readCachedArtwork(cacheKey: String): ByteArray? {
-    val activeCache = cache ?: return null
+  private fun readCachedArtwork(activeCache: SimpleCache, cacheKey: String): ByteArray? {
     val span = try {
       activeCache.getCachedSpans(cacheKey).firstOrNull { it.isCached && it.position == 0L }
     } catch (_: Exception) {
@@ -455,8 +528,7 @@ class AudioEngine(
   }
 
   /** 将缩放后的封面写入 SimpleCache,失败不影响本次封面显示 */
-  private fun writeCachedArtwork(cacheKey: String, bytes: ByteArray) {
-    val activeCache = cache ?: return
+  private fun writeCachedArtwork(activeCache: SimpleCache, cacheKey: String, bytes: ByteArray) {
     val length = bytes.size.toLong()
     if (length <= 0L) return
     val span = try {
@@ -656,6 +728,7 @@ class AudioEngine(
     private const val GENRE_TOKEN_B = "\u200B\u200B"
     private const val MAX_ARTWORK_BYTES = 30 * 1024 * 1024
     private const val MAX_ARTWORK_SIZE = 500
+    private const val MAX_PRELOAD_BYTES = 1024L * 1024L
     private const val DEFAULT_MIN_BUFFER_MS = 50_000
     private const val MAX_BUFFER_MS = 10 * 60 * 1000
     private const val MAX_BUFFER_BYTES = 32 * 1024 * 1024

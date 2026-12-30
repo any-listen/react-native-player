@@ -1,13 +1,14 @@
 package com.player.service
 
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
+import android.util.Log
+import android.view.KeyEvent
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.player.core.AudioEngine
@@ -22,6 +23,7 @@ class PlaybackService : MediaSessionService() {
   lateinit var engine: AudioEngine
     private set
   private var session: MediaSession? = null
+  private var currentMetadata: PlayerMetadata? = null
   private var bluetoothMonitor: BluetoothOutputMonitor? = null
 
   private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
@@ -30,6 +32,7 @@ class PlaybackService : MediaSessionService() {
     super.onCreate()
     val store = PlayerStore(this)
     val metadata = store.loadMetadata()
+    currentMetadata = metadata
     engine = AudioEngine(this, store.loadOptions(), metadata) { event, data ->
       PlayerEventService.dispatch(this, event, data)
     }
@@ -42,7 +45,7 @@ class PlaybackService : MediaSessionService() {
         SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER
       }
     )
-    if (metadata != null) createSession()
+    if (metadata != null) addSession(createSession())
     bluetoothMonitor = BluetoothOutputMonitor(audioManager) {
       engine.refreshSessionMetadata()
     }.also { it.start() }
@@ -50,11 +53,35 @@ class PlaybackService : MediaSessionService() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    // MediaButtonReceiver 使用 startForegroundService 启动,需在 5 秒内进入前台
-    if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
-      MediaButtonForegroundNotifier.enterForeground(this)
+    if (intent?.action == Intent.ACTION_MEDIA_BUTTON && needsForeground(intent)) {
+      try {
+        MediaButtonForegroundNotifier.enterForeground(this)
+      } catch (e: Exception) {
+        Log.w(TAG, "enterForeground failed", e)
+      }
     }
     return super.onStartCommand(intent, flags, startId)
+  }
+
+  /** 判断这次 ACTION_MEDIA_BUTTON 是否通过 startForegroundService 启动,需要在 5 秒内进入前台 */
+  private fun needsForeground(intent: Intent): Boolean {
+    val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+    } ?: return false
+    // MediaButtonReceiver 转发的 Intent 不带 session data;API 26+ 只会转发播放键,始终通过 startForegroundService 启动
+    if (intent.data == null) {
+      return when (event.keyCode) {
+        KeyEvent.KEYCODE_MEDIA_PLAY,
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+        KeyEvent.KEYCODE_HEADSETHOOK -> true
+        else -> false
+      }
+    }
+    // 带 session data 的 Intent 来自通知栏/PlaybackPendingIntent:Media3 在未请求播放时对全部按钮都使用 getForegroundService
+    return !engine.player.playWhenReady
   }
 
   private fun dispatchPlayerAction(action: String, value: Long?) {
@@ -70,7 +97,7 @@ class PlaybackService : MediaSessionService() {
     PlayerEventService.dispatch(this, PlayerEventType.ACTION, data)
   }
 
-  private fun createSession() {
+  private fun createSession(): MediaSession {
     val sessionPlayer = SessionPlayer(engine.player, ::dispatchPlayerAction)
     val builder = MediaSession.Builder(this, sessionPlayer)
       .setId(SESSION_ID)
@@ -82,10 +109,15 @@ class PlaybackService : MediaSessionService() {
     }
     val mediaSession = builder.build()
     session = mediaSession
-    addSession(mediaSession)
+    return mediaSession
   }
 
   fun updateMetadata(metadata: PlayerMetadata?) {
+    if (metadata == currentMetadata) {
+      if (metadata != null && session == null) addSession(createSession())
+      return
+    }
+    currentMetadata = metadata
     if (metadata == null) {
       setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER)
       session?.let {
@@ -93,19 +125,20 @@ class PlaybackService : MediaSessionService() {
         it.release()
       }
       session = null
-      stopForeground(STOP_FOREGROUND_REMOVE)
-      (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-        .cancel(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID)
       engine.updateMetadata(null)
     } else {
       setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_ALWAYS)
       engine.updateMetadata(metadata)
-      if (session == null) createSession()
+      if (session == null) addSession(createSession())
     }
   }
 
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
-    if (session == null) createSession()
+    if (session == null) {
+      if (currentMetadata == null) return null
+      // onGetSession 返回的 session 由 Media3 自动 addSession
+      createSession()
+    }
     return session
   }
 
@@ -121,5 +154,6 @@ class PlaybackService : MediaSessionService() {
 
   private companion object {
     private const val SESSION_ID = "any_listen_player"
+    private const val TAG = "PlaybackService"
   }
 }

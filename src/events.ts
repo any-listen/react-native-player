@@ -44,14 +44,34 @@ const listeners: { [K in keyof PlayerEventMap]: Set<Listener<K>> } = {
   playerAudioFocus: new Set(),
 }
 
+interface PendingPlayerAction {
+  action: PlayerActionEvent
+  at: number
+}
+
 // 冷启动时 Headless JS 可能早于业务监听注册完成,暂存播放动作待监听注册后再补发
-const pendingPlayerActions: PlayerActionEvent[] = []
+const pendingPlayerActions: PendingPlayerAction[] = []
 const MAX_PENDING_PLAYER_ACTIONS = 16
+// 超过该时间的暂存动作视为过期丢弃,避免 UI 初始化后重放迟到的旧操作
+const PLAYER_ACTION_MAX_AGE_MS = 10_000
+
+const prunePendingPlayerActions = (now: number) => {
+  while (pendingPlayerActions.length > 0) {
+    const first = pendingPlayerActions[0]
+    if (!first || now - first.at <= PLAYER_ACTION_MAX_AGE_MS) break
+    pendingPlayerActions.shift()
+  }
+}
 
 const queuePlayerAction = (action: PlayerActionEvent) => {
-  pendingPlayerActions.push(action)
+  const now = Date.now()
+  prunePendingPlayerActions(now)
+  pendingPlayerActions.push({ action, at: now })
   if (pendingPlayerActions.length > MAX_PENDING_PLAYER_ACTIONS) {
-    pendingPlayerActions.shift()
+    pendingPlayerActions.splice(
+      0,
+      pendingPlayerActions.length - MAX_PENDING_PLAYER_ACTIONS
+    )
   }
 }
 
@@ -82,9 +102,10 @@ export const addEventListener = <K extends keyof PlayerEventMap>(
 ) => {
   listeners[event].add(listener)
   if (event === 'playerAction' && pendingPlayerActions.length > 0) {
+    prunePendingPlayerActions(Date.now())
     const actions = pendingPlayerActions.splice(0)
     const actionListener = listener as Listener<'playerAction'>
-    actions.forEach((action) => {
+    actions.forEach(({ action }) => {
       actionListener(action)
     })
   }

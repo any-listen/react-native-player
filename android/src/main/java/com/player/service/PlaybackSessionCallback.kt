@@ -2,6 +2,7 @@ package com.player.service
 
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -13,6 +14,9 @@ import com.player.core.SessionPlayer
 
 @UnstableApi
 internal class PlaybackSessionCallback : MediaSession.Callback {
+  private var pendingPlayState: Boolean? = null
+  private var pendingPlayStateAt = 0L
+
   override fun onMediaButtonEvent(
     session: MediaSession,
     controllerInfo: MediaSession.ControllerInfo,
@@ -25,24 +29,62 @@ internal class PlaybackSessionCallback : MediaSession.Callback {
       @Suppress("DEPRECATION")
       intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
     } ?: return false
-    if (event.action != KeyEvent.ACTION_DOWN) return true
+    val isHandledKey = when (event.keyCode) {
+      KeyEvent.KEYCODE_MEDIA_PLAY,
+      KeyEvent.KEYCODE_MEDIA_PAUSE,
+      KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+      KeyEvent.KEYCODE_HEADSETHOOK,
+      KeyEvent.KEYCODE_MEDIA_NEXT,
+      KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+      KeyEvent.KEYCODE_MEDIA_STOP -> true
+      else -> false
+    }
+    if (!isHandledKey) return false
+    // 忽略长按产生的重复事件,避免重复触发 play/pause 等动作
+    if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return true
     val player = session.player as? SessionPlayer ?: return false
     when (event.keyCode) {
-      KeyEvent.KEYCODE_MEDIA_PLAY -> player.play()
-      KeyEvent.KEYCODE_MEDIA_PAUSE -> player.pause()
+      KeyEvent.KEYCODE_MEDIA_PLAY -> dispatchPlay(player, true)
+      KeyEvent.KEYCODE_MEDIA_PAUSE -> dispatchPlay(player, false)
       KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-      KeyEvent.KEYCODE_HEADSETHOOK ->
-        if (player.isPlaying || player.isPlaybackRequested()) player.pause() else player.play()
+      KeyEvent.KEYCODE_HEADSETHOOK -> dispatchPlay(player, !effectivePlaybackRequested(player))
       KeyEvent.KEYCODE_MEDIA_NEXT -> player.seekToNext()
       KeyEvent.KEYCODE_MEDIA_PREVIOUS -> player.seekToPrevious()
-      KeyEvent.KEYCODE_MEDIA_STOP -> player.stop()
-      else -> return false
+      KeyEvent.KEYCODE_MEDIA_STOP -> {
+        pendingPlayState = false
+        pendingPlayStateAt = SystemClock.elapsedRealtime()
+        player.stop()
+      }
     }
     return true
   }
 
-  private fun Player.isPlaybackRequested(): Boolean =
-    playWhenReady && playbackState != Player.STATE_IDLE && playbackState != Player.STATE_ENDED
+  private fun dispatchPlay(player: SessionPlayer, play: Boolean) {
+    pendingPlayState = play
+    pendingPlayStateAt = SystemClock.elapsedRealtime()
+    if (play) player.play() else player.pause()
+  }
+
+  /**
+   * 播放状态由 JS 侧异步处理,按键与 JS 回调 native 之间存在时间差;
+   * 在这段时间内以上一次请求的状态为准进行翻转,避免快速连按产生两个相同动作。
+   */
+  private fun effectivePlaybackRequested(player: SessionPlayer): Boolean {
+    val pending = pendingPlayState
+    if (pending != null) {
+      val resolved = player.playWhenReady == pending
+      val timedOut = SystemClock.elapsedRealtime() - pendingPlayStateAt > PLAY_TOGGLE_TIMEOUT_MS
+      if (resolved || timedOut) {
+        pendingPlayState = null
+      } else {
+        return pending
+      }
+    }
+    return player.playWhenReady &&
+      player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
+      player.playbackState != Player.STATE_IDLE &&
+      player.playbackState != Player.STATE_ENDED
+  }
 
   override fun onPlaybackResumption(
     mediaSession: MediaSession,
@@ -52,4 +94,8 @@ internal class PlaybackSessionCallback : MediaSession.Callback {
     Futures.immediateFuture(
       MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET),
     )
+
+  private companion object {
+    private const val PLAY_TOGGLE_TIMEOUT_MS = 1_500L
+  }
 }

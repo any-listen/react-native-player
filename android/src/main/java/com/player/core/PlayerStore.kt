@@ -22,11 +22,7 @@ data class PlayerMetadata(
   val artwork: String? = null,
   val lyric: String? = null,
   val duration: Long? = null,
-  val position: Long? = null,
-) {
-  // position 随播放持续变化,不参与一致性比较
-  fun sameAs(other: PlayerMetadata?): Boolean = other != null && copy(position = null) == other.copy(position = null)
-}
+)
 
 /** 原生层持久化,供播放服务启动时恢复 */
 class PlayerStore(context: Context) {
@@ -41,7 +37,7 @@ class PlayerStore(context: Context) {
       autoPlay = json.optBoolean("autoPlay", d.autoPlay),
       handleAudioFocus = json.optBoolean("handleAudioFocus", d.handleAudioFocus),
       audioOffload = json.optBoolean("audioOffload", d.audioOffload),
-      mute = json.optBoolean("mute", prefs.getBoolean(KEY_MUTE, d.mute)),
+      mute = json.optBoolean("mute", d.mute),
       volume = json.optDouble("volume", d.volume.toDouble()).toFloat().coerceIn(0f, 1f),
       playbackRate = json.optDouble("playbackRate", d.playbackRate.toDouble()).toFloat().coerceIn(0.1f, 4f),
     )
@@ -56,7 +52,7 @@ class PlayerStore(context: Context) {
       .put("mute", options.mute)
       .put("volume", options.volume.toDouble())
       .put("playbackRate", options.playbackRate.toDouble())
-    prefs.edit().putString(KEY_OPTIONS, json.toString()).remove(KEY_MUTE).apply()
+    prefs.edit().putString(KEY_OPTIONS, json.toString()).apply()
   }
 
   fun loadMetadata(): PlayerMetadata? {
@@ -70,7 +66,6 @@ class PlayerStore(context: Context) {
       artwork = str("artwork"),
       lyric = str("lyric"),
       duration = long("duration"),
-      position = long("position"),
     )
   }
 
@@ -82,7 +77,6 @@ class PlayerStore(context: Context) {
       .put("artwork", metadata.artwork ?: JSONObject.NULL)
       .put("lyric", metadata.lyric ?: JSONObject.NULL)
       .put("duration", metadata.duration ?: JSONObject.NULL)
-      .put("position", metadata.position ?: JSONObject.NULL)
     prefs.edit().putString(KEY_METADATA, json.toString()).apply()
   }
 
@@ -93,6 +87,5 @@ class PlayerStore(context: Context) {
   private companion object {
     const val KEY_OPTIONS = "options"
     const val KEY_METADATA = "metadata"
-    const val KEY_MUTE = "mute"
   }
 }

@@ -7,6 +7,7 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.UiThreadUtil
 import com.player.core.AudioEngine
+import com.player.core.PlaybackTimes
 import com.player.core.PlayerMetadata
 import com.player.core.PlayerOptions
 import com.player.core.PlayerStatus
@@ -22,9 +23,12 @@ class PlayerModule(reactContext: ReactApplicationContext) :
 
   override fun startService(promise: Promise) {
     UiThreadUtil.runOnUiThread {
-      val ready: () -> Unit = { promise.resolve(null) }
       try {
-        PlayerHub.start(reactApplicationContext, ready)
+        PlayerHub.start(
+          reactApplicationContext,
+          onReady = { promise.resolve(null) },
+          onFailure = { e -> promise.reject("START_SERVICE_FAILED", e) },
+        )
       } catch (e: Exception) {
         promise.reject("START_SERVICE_FAILED", e)
       }
@@ -46,45 +50,48 @@ class PlayerModule(reactContext: ReactApplicationContext) :
     UiThreadUtil.runOnUiThread {
       try {
         if (metadata == null) {
-          if (store.loadMetadata() != null) {
-            store.clearMetadata()
-            PlayerHub.updateMetadata(null)
-          }
-          promise.resolve(null)
-          return@runOnUiThread
+          store.clearMetadata()
+        } else {
+          val title = metadata.string("title") ?: throw IllegalArgumentException("metadata.title is required")
+          val next = PlayerMetadata(
+            title = title,
+            artist = metadata.string("artist"),
+            album = metadata.string("album"),
+            artwork = metadata.string("artwork"),
+            lyric = metadata.string("lyric"),
+            duration = metadata.number("duration")?.toLong(),
+          )
+          if (next != store.loadMetadata()) store.saveMetadata(next)
         }
-        val title = metadata.string("title") ?: throw IllegalArgumentException("metadata.title is required")
-        val next = PlayerMetadata(
-          title = title,
-          artist = metadata.string("artist"),
-          album = metadata.string("album"),
-          artwork = metadata.string("artwork"),
-          lyric = metadata.string("lyric"),
-          duration = metadata.number("duration")?.toLong(),
-          position = metadata.number("position")?.toLong(),
-        )
-        val changed = !next.sameAs(store.loadMetadata())
-        if (changed) store.saveMetadata(next)
-        // 服务未启动时自动启动;服务创建时会读取刚保存的元数据
-        startServiceThen(promise) {
-          if (changed) PlayerHub.updateMetadata(next)
-          promise.resolve(null)
-        }
+        applyMetadata(promise)
       } catch (e: Exception) {
         promise.reject("PLAYER_ERROR", e)
       }
     }
   }
 
+  /** 以持久化结果为准更新正在运行/启动中的播放服务;服务未启动时仅保留持久化数据 */
+  private fun applyMetadata(promise: Promise) {
+    val apply = {
+      try {
+        PlayerHub.updateMetadata(store.loadMetadata())
+        promise.resolve(null)
+      } catch (e: Exception) {
+        promise.reject("PLAYER_ERROR", e)
+      }
+    }
+    when {
+      PlayerHub.isRunning -> apply()
+      PlayerHub.isStarting -> PlayerHub.whenReady(apply, onFailure = { promise.reject("START_SERVICE_FAILED", it) })
+      else -> promise.resolve(null)
+    }
+  }
+
   override fun setResource(url: String, promise: Promise) {
     UiThreadUtil.runOnUiThread {
       startServiceThen(promise) { engine ->
-        try {
-          engine.setResource(url)
-          promise.resolve(null)
-        } catch (e: Exception) {
-          promise.reject("PLAYER_ERROR", e)
-        }
+        engine.setResource(url)
+        promise.resolve(null)
       }
     }
   }
@@ -116,11 +123,11 @@ class PlayerModule(reactContext: ReactApplicationContext) :
   override fun setCurrentTime(timeMs: Double, promise: Promise) = withEngine(promise) { it.seekTo(timeMs.toLong()) }
 
   override fun getTimes(promise: Promise) = onMain(promise) {
-    val (duration, buffered, position) = PlayerHub.engine?.getTimes() ?: Triple(0L, 0L, 0L)
+    val times = PlayerHub.engine?.getTimes() ?: PlaybackTimes(0L, 0L, 0L)
     Arguments.createMap().apply {
-      putDouble("duration", duration.toDouble())
-      putDouble("buffered", buffered.toDouble())
-      putDouble("position", position.toDouble())
+      putDouble("duration", times.duration.toDouble())
+      putDouble("buffered", times.buffered.toDouble())
+      putDouble("position", times.position.toDouble())
     }
   }
 
@@ -166,14 +173,22 @@ class PlayerModule(reactContext: ReactApplicationContext) :
   /** 服务未启动时自动启动,就绪后在主线程回调 engine;启动失败统一 reject START_SERVICE_FAILED */
   private fun startServiceThen(promise: Promise, block: (AudioEngine) -> Unit) {
     try {
-      PlayerHub.start(reactApplicationContext) {
-        val engine = PlayerHub.engine
-        if (engine == null) {
-          promise.reject("PLAYER_ERROR", IllegalStateException("Playback service is not ready"))
-        } else {
-          block(engine)
-        }
-      }
+      PlayerHub.start(
+        reactApplicationContext,
+        onReady = {
+          val engine = PlayerHub.engine
+          if (engine == null) {
+            promise.reject("PLAYER_ERROR", IllegalStateException("Playback service is not ready"))
+          } else {
+            try {
+              block(engine)
+            } catch (e: Exception) {
+              promise.reject("PLAYER_ERROR", e)
+            }
+          }
+        },
+        onFailure = { e -> promise.reject("START_SERVICE_FAILED", e) },
+      )
     } catch (e: Exception) {
       promise.reject("START_SERVICE_FAILED", e)
     }
@@ -190,9 +205,9 @@ class PlayerModule(reactContext: ReactApplicationContext) :
     }
   }
 
+  /** 服务未启动时直接忽略(与 getTimes/getState 的默认值行为保持一致,不产生未处理的 Promise rejection) */
   private fun withEngine(promise: Promise, block: (AudioEngine) -> Unit) = onMain(promise) {
-    val engine = PlayerHub.engine ?: throw IllegalStateException("Playback service is not started")
-    block(engine)
+    PlayerHub.engine?.let(block)
     null
   }
 

@@ -19,7 +19,6 @@ export interface Metadata {
   artwork?: string
   lyric?: string
   duration?: number
-  position?: number
 }
 
 export interface Times {

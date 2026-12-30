@@ -1,5 +1,6 @@
 package com.player.core
 
+import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -13,10 +14,14 @@ class SessionPlayer(
   player: Player,
   private val onAction: (action: String, value: Long?) -> Unit,
 ) : ForwardingPlayer(player) {
-  private val forcedCommands = Player.Commands.Builder()
+  // 只读命令供 MediaSession 与系统控制器读取状态/时间线/元数据;
+  // 会改变底层播放器状态的命令只暴露会转成 playerAction 的那些,避免绕过 JS 侧队列与状态管理
+  private val allowedCommands = Player.Commands.Builder()
+    .addAllReadOnlyCommands()
     .addAll(
       Player.COMMAND_PLAY_PAUSE,
       Player.COMMAND_STOP,
+      Player.COMMAND_SEEK_TO_DEFAULT_POSITION,
       Player.COMMAND_SEEK_TO_NEXT,
       Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
       Player.COMMAND_SEEK_TO_PREVIOUS,
@@ -28,10 +33,9 @@ class SessionPlayer(
     .build()
 
   // 播放队列在 JS 侧,底层只有一个条目,必须强制开放上一首/下一首
-  override fun getAvailableCommands(): Player.Commands =
-    super.getAvailableCommands().buildUpon().addAll(forcedCommands).build()
+  override fun getAvailableCommands(): Player.Commands = allowedCommands
 
-  override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
+  override fun isCommandAvailable(command: Int): Boolean = allowedCommands.contains(command)
 
   override fun play() = onAction(PlayerAction.PLAY, null)
 
@@ -50,11 +54,18 @@ class SessionPlayer(
 
   override fun seekToPreviousMediaItem() = onAction(PlayerAction.PREVIOUS, null)
 
-  override fun seekTo(positionMs: Long) = onAction(PlayerAction.SEEK, positionMs)
+  override fun seekTo(positionMs: Long) = onAction(PlayerAction.SEEK, normalizePosition(positionMs))
 
-  override fun seekTo(mediaItemIndex: Int, positionMs: Long) = onAction(PlayerAction.SEEK, positionMs)
+  override fun seekTo(mediaItemIndex: Int, positionMs: Long) =
+    onAction(PlayerAction.SEEK, normalizePosition(positionMs))
+
+  override fun seekToDefaultPosition() = onAction(PlayerAction.SEEK, 0L)
+
+  override fun seekToDefaultPosition(mediaItemIndex: Int) = onAction(PlayerAction.SEEK, 0L)
 
   override fun seekBack() = onAction(PlayerAction.SEEK_BACK, seekBackIncrement.takeIf { it > 0 })
 
   override fun seekForward() = onAction(PlayerAction.SEEK_FORWARD, seekForwardIncrement.takeIf { it > 0 })
+
+  private fun normalizePosition(positionMs: Long): Long = if (positionMs == C.TIME_UNSET) 0L else positionMs
 }
