@@ -101,13 +101,19 @@ class PlaybackService : MediaSessionService() {
     val sessionPlayer = SessionPlayer(engine.player, ::dispatchPlayerAction)
     val builder = MediaSession.Builder(this, sessionPlayer)
       .setId(SESSION_ID)
-      .setCallback(PlaybackSessionCallback())
+      .setCallback(PlaybackSessionCallback(::dispatchPlayerAction))
     packageManager.getLaunchIntentForPackage(packageName)?.let {
       builder.setSessionActivity(
         PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),
       )
     }
     val mediaSession = builder.build()
+    mediaSession.setMediaButtonPreferences(
+      listOf(
+        PlayerNotificationProvider.createPlaceholderButton(),
+        PlayerNotificationProvider.createExitButton(),
+      ),
+    )
     session = mediaSession
     return mediaSession
   }

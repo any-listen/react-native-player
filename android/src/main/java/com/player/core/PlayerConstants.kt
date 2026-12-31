@@ -17,6 +17,7 @@ object PlayerAction {
   const val NEXT = "next"
   const val PREVIOUS = "previous"
   const val STOP = "stop"
+  const val EXIT = "exit"
   const val SEEK = "seek"
   const val SEEK_BACK = "seekBack"
   const val SEEK_FORWARD = "seekForward"

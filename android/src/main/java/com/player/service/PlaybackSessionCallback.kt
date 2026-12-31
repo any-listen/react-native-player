@@ -2,20 +2,64 @@ package com.player.service
 
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionCommands
+import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.player.core.PlayerAction
 import com.player.core.SessionPlayer
 
 @UnstableApi
-internal class PlaybackSessionCallback : MediaSession.Callback {
+internal class PlaybackSessionCallback(
+  private val onAction: (action: String, value: Long?) -> Unit,
+) : MediaSession.Callback {
   private var pendingPlayState: Boolean? = null
   private var pendingPlayStateAt = 0L
+
+  override fun onConnectAsync(
+    session: MediaSession,
+    controller: MediaSession.ControllerInfo,
+  ): ListenableFuture<MediaSession.ConnectionResult> {
+    val defaultCommands = if (controller.isTrusted) {
+      MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+    } else {
+      MediaSession.ConnectionResult.DEFAULT_UNTRUSTED_SESSION_COMMANDS
+    }
+    val sessionCommands = SessionCommands.Builder()
+      .addSessionCommands(defaultCommands.commands)
+      .add(placeholderCommand)
+      .add(exitCommand)
+      .build()
+    return Futures.immediateFuture(
+      MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+        .setAvailableSessionCommands(sessionCommands)
+        .build(),
+    )
+  }
+
+  override fun onCustomCommand(
+    session: MediaSession,
+    controller: MediaSession.ControllerInfo,
+    customCommand: SessionCommand,
+    args: Bundle,
+  ): ListenableFuture<SessionResult> {
+    if (customCommand.customAction == PlayerNotificationProvider.PLACEHOLDER_ACTION) {
+      return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+    }
+    if (customCommand.customAction == PlayerAction.EXIT) {
+      onAction(PlayerAction.EXIT, null)
+      return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+    }
+    return super.onCustomCommand(session, controller, customCommand, args)
+  }
 
   override fun onMediaButtonEvent(
     session: MediaSession,
@@ -97,5 +141,8 @@ internal class PlaybackSessionCallback : MediaSession.Callback {
 
   private companion object {
     private const val PLAY_TOGGLE_TIMEOUT_MS = 1_500L
+    private val placeholderCommand =
+      SessionCommand(PlayerNotificationProvider.PLACEHOLDER_ACTION, Bundle.EMPTY)
+    private val exitCommand = SessionCommand(PlayerAction.EXIT, Bundle.EMPTY)
   }
 }

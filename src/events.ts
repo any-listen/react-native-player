@@ -14,6 +14,7 @@ export type PlayerActionEvent =
   | { action: 'next' }
   | { action: 'previous' }
   | { action: 'stop' }
+  | { action: 'exit' }
   | { action: 'seek'; position: number }
   | { action: 'seekBack'; increment?: number }
   | { action: 'seekForward'; increment?: number }
