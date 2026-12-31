@@ -130,6 +130,10 @@ internal class PlaybackSessionCallback(
       player.playbackState != Player.STATE_ENDED
   }
 
+  /**
+   * 播放队列由 JS 侧管理,这里无法同步提供条目,所以返回空列表;
+   * 空播放器收到播放请求时 Media3 之后仍会调用 [SessionPlayer.play],由 playerAction 事件让 JS 恢复队列
+   */
   override fun onPlaybackResumption(
     mediaSession: MediaSession,
     controller: MediaSession.ControllerInfo,

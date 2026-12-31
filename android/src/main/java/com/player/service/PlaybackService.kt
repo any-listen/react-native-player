@@ -141,12 +141,24 @@ class PlaybackService : MediaSessionService() {
 
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
     if (session == null) {
-      if (currentMetadata == null) return null
+      // 媒体键冷启动时即使没有持久化的 metadata 也要给出 session,
+      // 否则 Media3 会直接停掉服务,按键事件送不到 JS,无法恢复播放
+      if (currentMetadata == null && !isMediaButtonStart(controllerInfo)) return null
       // onGetSession 返回的 session 由 Media3 自动 addSession
       createSession()
     }
     return session
   }
+
+  /**
+   * 媒体键经 MediaButtonReceiver 启动服务(App 未运行,或已退出清掉了 metadata)时,
+   * Media3 会用带 [MediaSessionService.CONNECTION_HINT_KEY_CONTROLLER_INFO_TYPE] hint 的
+   * fallback controller 调用 onGetSession;按键随后经 onMediaButtonEvent 转成 playerAction 交给 JS
+   */
+  private fun isMediaButtonStart(controllerInfo: MediaSession.ControllerInfo): Boolean =
+    controllerInfo.connectionHints.getString(
+      MediaSessionService.CONNECTION_HINT_KEY_CONTROLLER_INFO_TYPE,
+    ) == Intent.ACTION_MEDIA_BUTTON
 
   override fun onDestroy() {
     bluetoothMonitor?.stop()

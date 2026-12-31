@@ -17,6 +17,11 @@ import com.player.core.PlayerAction
 /** 有歌词时在通知栏用歌词替换副标题 */
 @UnstableApi
 class PlayerNotificationProvider(context: Context) : DefaultMediaNotificationProvider(context) {
+  init {
+    // 通知栏/状态栏使用 App 的 logo 作为小图标
+    setSmallIcon(R.drawable.logo)
+  }
+
   override fun getNotificationContentText(metadata: MediaMetadata): CharSequence? =
     metadata.extras?.getString(AudioEngine.KEY_LYRIC)?.takeIf { it.isNotBlank() }
       ?: super.getNotificationContentText(metadata)

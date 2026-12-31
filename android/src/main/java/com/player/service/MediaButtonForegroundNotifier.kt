@@ -69,7 +69,7 @@ internal object MediaButtonForegroundNotifier {
       )
     }
     return builder
-      .setSmallIcon(R.drawable.play)
+      .setSmallIcon(R.drawable.logo)
       .setContentTitle(title)
       .setVisibility(Notification.VISIBILITY_PUBLIC)
       .setCategory(Notification.CATEGORY_TRANSPORT)
