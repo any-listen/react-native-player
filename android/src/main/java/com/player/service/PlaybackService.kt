@@ -1,5 +1,6 @@
 package com.player.service
 
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.KeyEvent
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.player.core.AudioEngine
@@ -160,6 +162,18 @@ class PlaybackService : MediaSessionService() {
       MediaSessionService.CONNECTION_HINT_KEY_CONTROLLER_INFO_TYPE,
     ) == Intent.ACTION_MEDIA_BUTTON
 
+  /**
+   * 主动移除通知栏的媒体通知/占位通知。Media3 的 onDestroy 不会处理通知,
+   * 服务停止后通知会残留到进程被结束,表现为通知栏突兀消失,
+   * 所以停止/销毁服务前需要先同步清理通知(不影响 MediaButtonReceiver 的媒体键注册)
+   */
+  fun clearNotification() {
+    stopForeground(STOP_FOREGROUND_REMOVE)
+    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(
+      DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID,
+    )
+  }
+
   override fun onDestroy() {
     bluetoothMonitor?.stop()
     bluetoothMonitor = null
@@ -168,6 +182,10 @@ class PlaybackService : MediaSessionService() {
     session = null
     engine.release()
     super.onDestroy()
+    // 释放 session 后 Media3 不会再更新通知,此时再清理一遍,避免暂停时的异步通知更新重新弹出
+    clearNotification()
+    // onDestroy 执行完才算彻底停止,通知等待的调用方(JS stopService)
+    PlayerHub.onServiceStopped()
   }
 
   private companion object {

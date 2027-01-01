@@ -12,14 +12,20 @@ import com.player.core.PlayerMetadata
 @UnstableApi
 object PlayerHub {
   private const val START_TIMEOUT_MS = 5_000L
+  private const val STOP_TIMEOUT_MS = 1_500L
 
   private class Waiter(val onReady: () -> Unit, val onFailure: (Exception) -> Unit) {
+    var timeout: Runnable? = null
+  }
+
+  private class StopWaiter(val onStopped: () -> Unit) {
     var timeout: Runnable? = null
   }
 
   private var service: PlaybackService? = null
   private var stopping = false
   private val waiters = mutableListOf<Waiter>()
+  private val stopWaiters = mutableListOf<StopWaiter>()
   private val mainHandler = Handler(Looper.getMainLooper())
 
   val engine: AudioEngine? get() = service?.engine
@@ -52,13 +58,39 @@ object PlayerHub {
     addWaiter(null, Waiter(onReady, onFailure))
   }
 
-  fun stop(context: Context) {
+  /**
+   * 停止播放服务。[onStopped] 在服务真正销毁(PlaybackService.onDestroy 执行完)后回调;
+   * 服务本来就没运行、或超时仍未销毁(例如被外部 MediaController 绑定而延迟)时也会回调
+   */
+  fun stop(context: Context, onStopped: () -> Unit = {}) {
     stopping = true
     failWaiters(IllegalStateException("Playback service was stopped"))
+    val current = service
+    if (current == null) {
+      try {
+        context.stopService(Intent(context, PlaybackService::class.java))
+      } catch (e: Exception) {
+        stopping = false
+        throw e
+      }
+      // 服务未运行,不会触发 onDestroy,直接回调
+      onStopped()
+      return
+    }
+    // 先同步清掉通知再停服务,否则进程退出时通知会残留到进程被结束
+    current.clearNotification()
+    val waiter = StopWaiter(onStopped).also { stopWaiters.add(it) }
+    val timeout = Runnable {
+      if (stopWaiters.remove(waiter)) waiter.onStopped()
+    }
+    waiter.timeout = timeout
+    mainHandler.postDelayed(timeout, STOP_TIMEOUT_MS)
     try {
       context.stopService(Intent(context, PlaybackService::class.java))
     } catch (e: Exception) {
       stopping = false
+      stopWaiters.remove(waiter)
+      mainHandler.removeCallbacks(timeout)
       throw e
     }
   }
@@ -83,6 +115,16 @@ object PlayerHub {
   fun onServiceDestroyed(destroyed: PlaybackService) {
     if (service === destroyed) service = null
     stopping = false
+  }
+
+  /** 服务已完全销毁(PlaybackService.onDestroy 执行完),通知等待停止的调用方 */
+  fun onServiceStopped() {
+    val pending = stopWaiters.toList()
+    stopWaiters.clear()
+    pending.forEach { waiter ->
+      waiter.timeout?.let { mainHandler.removeCallbacks(it) }
+      waiter.onStopped()
+    }
   }
 
   private fun addWaiter(context: Context?, waiter: Waiter) {

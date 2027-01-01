@@ -35,9 +35,15 @@ class PlayerModule(reactContext: ReactApplicationContext) :
     }
   }
 
-  override fun stopService(promise: Promise) = onMain(promise) {
-    PlayerHub.stop(reactApplicationContext)
-    null
+  override fun stopService(promise: Promise) {
+    UiThreadUtil.runOnUiThread {
+      try {
+        // 等服务真正销毁(通知已清理、播放器已释放)后再 resolve,避免 JS 立刻结束进程导致清理被中断
+        PlayerHub.stop(reactApplicationContext) { promise.resolve(null) }
+      } catch (e: Exception) {
+        promise.reject("PLAYER_ERROR", e)
+      }
+    }
   }
 
   override fun setOptions(opts: ReadableMap, promise: Promise) = onMain(promise) {
